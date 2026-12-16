@@ -43,6 +43,10 @@ static volatile uint32_t __attribute__((section(".uninitialized_data"))) stall_p
 #define STALL_RING 24
 static volatile uint32_t __attribute__((section(".uninitialized_data"))) stall_ring[STALL_RING][2];
 static volatile uint32_t __attribute__((section(".uninitialized_data"))) stall_ring_n;
+/* the last run's stall, kept at this boot's start: the boot's own waits (no
+ * main loop yet) are stalls too and take the ring within half a second */
+static volatile uint32_t __attribute__((section(".uninitialized_data"))) stall_prev_ring[STALL_RING][2];
+static volatile uint32_t __attribute__((section(".uninitialized_data"))) stall_prev[4];   /* magic, PC, LR, the ring's count */
 static volatile uint32_t __attribute__((section(".uninitialized_data"))) crash_info[12];
 #define CRASH_HARDFAULT 0xDEADBEEFu
 #define CRASH_PANIC     0xDEADCAFEu
@@ -488,6 +492,12 @@ static void __attribute__((naked, section(".time_critical.prof1_isr"))) prof1_is
 }
 
 void frank_stall_watch_start(void) {
+    if (stall_pc[0] == 0x57A11000u) {
+        stall_prev[0] = stall_pc[0], stall_prev[1] = stall_pc[1], stall_prev[2] = stall_pc[2];
+        stall_prev[3] = stall_ring_n <= STALL_RING ? stall_ring_n : 0;
+        for (int i = 0; i < STALL_RING; i++)
+            stall_prev_ring[i][0] = stall_ring[i][0], stall_prev_ring[i][1] = stall_ring[i][1];
+    }
     stall_pc[0] = 0;
     stall_seen_tick = crumbs[3];
 #if PICO_RP2040
