@@ -108,13 +108,17 @@ static void window_whole(frank_window_t *w) {
 
 /* the single-mode back-ends: their one row from the catalogue, so that
  * frank_video_cur_timing() and frame_lines() answer there too */
+static unsigned __attribute__((unused)) sys_mhz(void) { return (clock_get_hz(clk_sys) + 500000u) / 1000000u; }
+
+/* the row at the running clock: a firmware that sets clk_sys itself (a settings
+ * menu, FRANK_RUNTIME_BOARD) is not at FRANK_CPU_MHZ, and the row of the build's
+ * clock (25.2 MHz) cannot be made at 540, where the init then panicked */
 static void __attribute__((unused)) catalogue_init(int vb) {   /* not on HSTX */
-    if (!frank_video_timing(FRANK_MODE_640x480_60, vb, FRANK_CPU_MHZ, &cur_timing))
+    if (!frank_video_timing(FRANK_MODE_640x480_60, vb, sys_mhz(), &cur_timing) &&
+        !frank_video_timing(FRANK_MODE_640x480_60, vb, FRANK_CPU_MHZ, &cur_timing))
         frank_video_timing(FRANK_MODE_640x480_60, FRANK_VB_HSTX, 252, &cur_timing);   /* the VESA row */
     window_whole(&window);
 }
-
-static unsigned __attribute__((unused)) sys_mhz(void) { return (clock_get_hz(clk_sys) + 500000u) / 1000000u; }
 
 /* the back-ends that take the catalogue, the window and lines in the
  * firmware's own format: HSTX (the line builder in its IRQ), the PIO LUT
