@@ -43,6 +43,9 @@ void hstx_di_queue_set_v_total(uint32_t v_total);
  * @param value samples_per_line in 16.16 fixed-point
  */
 void hstx_di_queue_set_samples_per_line_fp(uint32_t value);
+/* the exact credit: `step` a line (rate x the line's pixels), `cost` a sample
+ * (the pixel clock); the accumulator starts again */
+void hstx_di_queue_set_credit(uint32_t step, uint32_t cost);
 
 /**
  * Advance the Data Island scheduler by one scanline.

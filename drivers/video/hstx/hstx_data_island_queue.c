@@ -19,6 +19,9 @@ static uint32_t audio_sample_accum = 0; // Fixed-point accumulator
 static uint32_t cached_v_total_lines = 525;
 #define DEFAULT_SAMPLES_PER_FRAME (48000 / 60)
 static uint32_t samples_per_line_fp = (DEFAULT_SAMPLES_PER_FRAME << 16) / 525;
+/* what a sample costs of the credit: 1.0 in 16.16, or the pixel clock when
+ * the line's step is exact (hstx_di_queue_set_credit) */
+static uint32_t audio_sample_cost = 1u << 16;
 
 // Limit accumulator to avoid overflow if we run dry.
 // Clamping to 1 packet (plus a tiny margin is implicit) ensures we don't burst.
@@ -40,6 +43,7 @@ void hstx_di_queue_set_sample_rate(uint32_t sample_rate)
 {
     uint32_t samples_per_frame = sample_rate / 60;
     samples_per_line_fp = (samples_per_frame << 16) / cached_v_total_lines;
+    audio_sample_cost = 1u << 16;
 }
 
 void hstx_di_queue_set_v_total(uint32_t v_total)
@@ -50,6 +54,18 @@ void hstx_di_queue_set_v_total(uint32_t v_total)
 void hstx_di_queue_set_samples_per_line_fp(uint32_t value)
 {
     samples_per_line_fp = value;
+    audio_sample_cost = 1u << 16;
+}
+
+/* the credit, exact: a line adds `step` (rate x its pixels), a sample costs
+ * `cost` (the pixel clock). A step in 16.16 rounded down ran some ppm slow of
+ * the ACR: a sample every few seconds out of the sink's FIFO (hdmi_pio
+ * 8f18089: the sound dropping on a Xiaomi TV). */
+void hstx_di_queue_set_credit(uint32_t step, uint32_t cost)
+{
+    samples_per_line_fp = step;
+    audio_sample_cost = cost;
+    audio_sample_accum = 0;
 }
 
 bool hstx_di_queue_push(const hstx_data_island_t *island)
@@ -194,8 +210,9 @@ void __not_in_flash_func(hstx_di_queue_post)(void)
 const uint32_t *__scratch_x("") hstx_di_queue_get_audio_packet(void)
 {
     // Check if it's time to send a 4-sample audio packet (every ~2.6 lines)
-    if (audio_sample_accum >= (4 << 16)) {
-        audio_sample_accum -= (4 << 16);
+    const uint32_t four = 4u * audio_sample_cost;
+    if (audio_sample_accum >= four) {
+        audio_sample_accum -= four;
         if (audio_source) {
             audio_island_used = true; /* copied into the line at once */
             return audio_island.words;

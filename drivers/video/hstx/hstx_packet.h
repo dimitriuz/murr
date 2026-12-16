@@ -36,6 +36,7 @@ typedef struct {
 
 void hstx_packet_init(hstx_packet_t *packet);
 void hstx_packet_set_acr(hstx_packet_t *packet, uint32_t n, uint32_t cts);
+void hstx_packet_audio_infoframe_by_stream(hstx_packet_t *packet); /* CT / SF / SS = 0 */
 void hstx_packet_set_audio_infoframe(hstx_packet_t *packet, uint32_t sample_rate, uint8_t channels,
                                      uint8_t bits_per_sample);
 /* aspect: 0 no data (as pico_hdmi sent it), 1 4:3, 2 16:9 (the picture aspect

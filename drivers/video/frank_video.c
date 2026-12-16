@@ -1641,7 +1641,22 @@ static uint32_t v_total, v_fp, v_sync_end, v_blank;   /* the row's lines */
 static bool dvi_now, dvi_req, snap_on;
 static volatile bool snap_pending, pk_pending;
 static int avi_aspect;                                /* 0 none, 1 4:3, 2 16:9 */
-static uint32_t audio_hz = 44100, spl_fp, audio_acc;  /* samples a line, 16.16 */
+/* the credit, exact: a line adds rate x its pixels, a sample costs the pixel
+ * clock (hdmi_pio 8f18089: a step in 16.16 rounded down ran some ppm slow of
+ * the ACR, a sample every few seconds out of the sink's FIFO: the sound
+ * dropping on a Xiaomi TV) */
+static uint32_t audio_hz = 44100, audio_step, audio_cost, audio_acc;
+/* the line of the last ACR: one on an active line too, each ACR_ACTIVE_LINES
+ * (pico-speccy 79f52e7a: the blanking's ACRs alone leave the picture's lines,
+ * 10 ms and more, without one, and some sinks drop the sound there). Only a
+ * line with no packet takes it: no audio packet moves. */
+#ifndef FRANK_HDMI_LUT_ACR_LINES
+#define FRANK_HDMI_LUT_ACR_LINES 32
+#endif
+static uint32_t acr_last;
+#ifndef FRANK_HDMI_AIF_BY_STREAM
+#define FRANK_HDMI_AIF_BY_STREAM 1   /* the Audio InfoFrame's CT / SF / SS = 0 */
+#endif
 static uint32_t rate_code;   /* IEC 60958 bits 24-27 of audio_hz (build_packets: the line path stays in RAM) */
 static uint32_t iec_frame;                            /* the IEC 60958 block: 0..191 */
 static uint8_t audio_nib[32][3];
@@ -1697,9 +1712,13 @@ static void build_packets(const frank_timing_t *tm) {
     for (int j = 0; j < 4; j++) p.subpacket[j][7] = bch(p.subpacket[j], 7);
     packet_fixed(TL_PK_VSI, &p);
     hstx_packet_set_audio_infoframe(&p, audio_hz, 2, 16);
+#if FRANK_HDMI_AIF_BY_STREAM
+    hstx_packet_audio_infoframe_by_stream(&p);
+#endif
     packet_fixed(TL_PK_AIF, &p);
     rate_code = frank_iec_rate_code(audio_hz);
-    spl_fp = (uint32_t)((uint64_t)audio_hz * frank_timing_h_total(tm) * 65536u / tm->pixel_hz);
+    audio_step = audio_hz * frank_timing_h_total(tm);
+    audio_cost = tm->pixel_hz;
     audio_acc = 0;   /* a new rate or row: the credit of the old one is void */
 }
 
@@ -1789,13 +1808,16 @@ static void __not_in_flash_func(island)(uint16_t *it, uint32_t v, bool vsync, ui
         if (i < 4) id = (int)i + 1;        /* ACR, AVI, VSI, AIF */
         else if ((i & 3) == 0) id = TL_PK_ACR;
     }
-    audio_acc += spl_fp;
-    if (id < 0 && audio_acc >= 4u << 16) {
-        audio_acc -= 4u << 16;
+    audio_acc += audio_step;
+    if (id < 0 && audio_acc >= 4u * audio_cost) {
+        audio_acc -= 4u * audio_cost;
         audio_packet(audio_nib, vsync);
         if (!dvi_now) tl_island_audio(&tl, it, (int)slot, audio_nib);
         return;
     }
+    if (id == TL_PK_ACR) acr_last = v;
+    else if (FRANK_HDMI_LUT_ACR_LINES && id < 0 && v >= v_blank && v - acr_last >= FRANK_HDMI_LUT_ACR_LINES)
+        id = TL_PK_ACR, acr_last = v;
     if (!dvi_now) tl_island_fixed(&tl, it, id < 0 ? TL_PK_NULL : id, vsync);
 }
 

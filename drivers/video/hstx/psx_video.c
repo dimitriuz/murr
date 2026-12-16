@@ -255,6 +255,18 @@ static uint32_t vblank_acr_vsync_off[LINE_WORDS], vblank_acr_vsync_off_len;
 static uint32_t vblank_infoframe_vsync_on[LINE_WORDS], vblank_infoframe_vsync_on_len;
 static uint32_t vblank_infoframe_vsync_off[LINE_WORDS], vblank_infoframe_vsync_off_len;
 static uint32_t vblank_avi_infoframe[LINE_WORDS], vblank_avi_infoframe_len;
+/* an ACR on an active line too, each PSXV_ACR_ACTIVE_LINES (pico-speccy
+ * 79f52e7a, hdmi_pio 8f18089: the blanking's ACRs alone leave the picture's
+ * lines, 10 ms and more, without one, and some sinks drop the sound there).
+ * Only a line with no audio packet takes it. */
+#ifndef PSXV_ACR_ACTIVE_LINES
+#define PSXV_ACR_ACTIVE_LINES 32
+#endif
+#ifndef PSXV_AIF_BY_STREAM
+#define PSXV_AIF_BY_STREAM 1   /* the Audio InfoFrame's CT / SF / SS = 0 */
+#endif
+static hstx_data_island_t acr_island;   /* vsync off */
+static uint32_t acr_active_last;
 
 // ============================================================================
 // HSTX Resync - Reset output to sync with input VSYNC
@@ -486,6 +498,12 @@ static inline void __scratch_x("")
             vactive_di_len = build_line_with_di_lm(buf, di_words, false, true, lm);
             ch->read_addr = (uintptr_t)buf;
             ch->transfer_count = vactive_di_len;
+        } else if (PSXV_ACR_ACTIVE_LINES &&
+                   (active_line < acr_active_last || active_line - acr_active_last >= PSXV_ACR_ACTIVE_LINES)) {
+            acr_active_last = active_line;   /* (active_line < the last: a new frame) */
+            vactive_di_len = build_line_with_di_lm(buf, acr_island.words, false, true, lm);
+            ch->read_addr = (uintptr_t)buf;
+            ch->transfer_count = vactive_di_len;
         } else if (lm) {
             ch->read_addr = (uintptr_t)vactive_di_null_lm;
             ch->transfer_count = vactive_di_null_lm_len;
@@ -641,8 +659,7 @@ static void configure_audio_packets(uint32_t sample_rate)
     hstx_di_queue_set_rate_code(frank_iec_rate_code(sample_rate));
     hstx_di_queue_set_v_total(MODE_V_TOTAL_LINES);
     // samples per line from the line rate (the queue itself assumes 60 Hz)
-    hstx_di_queue_set_samples_per_line_fp(
-        (uint32_t)((uint64_t)sample_rate * MODE_H_TOTAL_PIXELS * 65536u / MODE_PIXEL_HZ));
+    hstx_di_queue_set_credit(sample_rate * (uint32_t)MODE_H_TOTAL_PIXELS, MODE_PIXEL_HZ);
 
     hstx_packet_t packet;
     hstx_data_island_t island;
@@ -655,8 +672,12 @@ static void configure_audio_packets(uint32_t sample_rate)
     vblank_acr_vsync_on_len = build_line_with_di(vblank_acr_vsync_on, island.words, true, false);
     hstx_encode_data_island(&island, &packet, false, true);
     vblank_acr_vsync_off_len = build_line_with_di(vblank_acr_vsync_off, island.words, false, false);
+    acr_island = island;
 
     hstx_packet_set_audio_infoframe(&packet, sample_rate, 2, 16);
+#if PSXV_AIF_BY_STREAM
+    hstx_packet_audio_infoframe_by_stream(&packet);
+#endif
     hstx_encode_data_island(&island, &packet, true, true);
     vblank_infoframe_vsync_on_len = build_line_with_di(vblank_infoframe_vsync_on, island.words, true, false);
     hstx_encode_data_island(&island, &packet, false, true);
