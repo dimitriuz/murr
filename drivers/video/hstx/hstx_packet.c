@@ -181,6 +181,18 @@ void hstx_packet_set_audio_infoframe(hstx_packet_t *packet, uint32_t sample_rate
     compute_all_parity(packet);
 }
 
+/* An Audio InfoFrame's CT / SF / SS = 0, "refer to the stream header": what
+ * CEA-861 asks of HDMI LPCM (pico-speccy; hdmi_pio 8f18089). The rate is in
+ * the ACR and the channel status; the channel count stays. */
+void hstx_packet_audio_infoframe_by_stream(hstx_packet_t *packet)
+{
+    packet->subpacket[0][1] &= 0x07;
+    packet->subpacket[0][2] = 0x00;
+    packet->subpacket[0][0] = 0x00;   /* the old checksum is not in the sum */
+    compute_infoframe_checksum(packet);
+    compute_all_parity(packet);
+}
+
 void hstx_packet_set_avi_infoframe(hstx_packet_t *packet, uint8_t vic, uint8_t pixel_repetition)
 {
     hstx_packet_set_avi_infoframe_aspect(packet, vic, pixel_repetition, 0);
