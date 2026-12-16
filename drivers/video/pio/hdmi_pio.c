@@ -1038,8 +1038,27 @@ void psxv_init(void) {
     prepare_line(1, 1);
 }
 
+/* DVI to HDMI while the output runs: the link dropped for a moment, so that
+ * the sink takes it anew. A sink that locked on the DVI picture (a warm
+ * restart: it never lost the clock) stayed in DVI and played no sound until
+ * its cable was put in again (a Xiaomi TV on Z0). The pins' output enables
+ * off for a quarter of a second, from before the frame that turns HDMI. */
+#ifndef HDMI_PIO_RELOCK_MS
+#define HDMI_PIO_RELOCK_MS 250
+#endif
+static void link_pins(bool on) {
+    for (int i = 0; i < 2; i++) gpio_set_oeover(PIN_CLK + i, on ? GPIO_OVERRIDE_NORMAL : GPIO_OVERRIDE_LOW);
+    for (int i = 0; i < 6; i++) gpio_set_oeover(PIN_DATA + i, on ? GPIO_OVERRIDE_NORMAL : GPIO_OVERRIDE_LOW);
+}
+
 void hdmi_pio_set_dvi(bool on) {
+    const bool relock = HDMI_PIO_RELOCK_MS && running && !on && dvi_only;
+    if (relock) link_pins(false);
     dvi_only = on;
+    if (relock) {
+        busy_wait_ms(HDMI_PIO_RELOCK_MS);   /* (more than a frame: HDMI lines by then) */
+        link_pins(true);
+    }
     if (!running) { /* before the start: the two lines made already too */
         dvi_now = on;
         prepare_line(0, 0);
