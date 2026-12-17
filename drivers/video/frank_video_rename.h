@@ -57,6 +57,7 @@
 #define frank_video_build_us FV_NAME(frank_video_build_us)
 #define frank_video_pump FV_NAME(frank_video_pump)
 #define frank_video_set_colour_snap FV_NAME(frank_video_set_colour_snap)
+#define frank_video_set_colour_mix FV_NAME(frank_video_set_colour_mix)
 #define frank_video_spare FV_NAME(frank_video_spare)
 #define frank_video_tft_brightness FV_NAME(frank_video_tft_brightness)
 #define frank_video_tft_panel FV_NAME(frank_video_tft_panel)

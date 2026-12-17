@@ -134,6 +134,15 @@ static uint8_t border8;                  /* the border colour's pin byte */
 static uint32_t borderw;                 /* and word */
 static vga_scan_line_fn line_fn;
 static const uint16_t *frame_pal;
+#if FRANK_VIDEO_MASK
+static const uint32_t *volatile cmix;    /* the colour mix, or NULL */
+bool vga_scan_set_colour_mix(const uint32_t *mix) {
+    cmix = mix;
+    return true;
+}
+#else
+bool vga_scan_set_colour_mix(const uint32_t *mix) { return mix == NULL; }
+#endif
 static void (*blank_hook)(void);
 
 static inline uint32_t px_bytes(void) { return wide ? 4u : 1u; }
@@ -306,6 +315,14 @@ static inline uint32_t __not_in_flash_func(c555)(uint32_t v) {   /* BGR555 -> 0x
  * times the SRAM (pico-amiga's PICO_DV heap) for nothing a line needs */
 #define VGA_O2 __attribute__((optimize("O2")))
 
+#if FRANK_VIDEO_GRILLE || FRANK_VIDEO_MASK
+/* a colour through the mix (if any) and the DIM flags: one copy for the
+ * masked loops */
+static uint32_t __attribute__((noinline)) __not_in_flash_func(crt_stage)(const uint32_t *mix, uint32_t c, uint32_t flags) {
+    if (mix) c = frank_colour_mix(mix, c);
+    return dim(c, flags);
+}
+#endif
 static void VGA_O2 __not_in_flash_func(line_palette)(const frank_line_t *ln, uint32_t y, uint32_t n) {
     const uint16_t *pal = ln->pal ? (const uint16_t *)ln->pal : frame_pal;
     if (!pal) return;
@@ -316,33 +333,47 @@ static void VGA_O2 __not_in_flash_func(line_palette)(const frank_line_t *ln, uin
         return;
     }
 #endif
-#if FRANK_VIDEO_GRILLE
-    if (ln->pal_odd) {   /* a CRT grille: each column mod 4 its own palette */
-        const uint16_t *odd = (const uint16_t *)ln->pal_odd;
+#if FRANK_VIDEO_GRILLE || FRANK_VIDEO_MASK
+    const uint16_t *const odd = FRANK_VIDEO_GRILLE ? (const uint16_t *)ln->pal_odd : NULL;
+#if FRANK_VIDEO_MASK
+    const uint32_t *const cm = odd ? NULL : cmix;
+    const uint32_t mk = odd ? 0 : ln->mask;
+#else
+    const uint32_t *const cm = NULL;
+    const uint32_t mk = 0;
+#endif
+    if (odd || mk || cm) {
+        /* a CRT grille: each column mod 4 its own palette (pal_odd), or the
+         * line's through the colour mix, the DIM flags and its level (mask) */
         const uint32_t np = ln->fmt == FRANK_PX_PAL4 ? 16 : 256;
-        const bool g4 = (f & FRANK_LINE_GRILLE4) != 0;
-        const uint16_t *tp[4] = {pal, odd, g4 ? odd + np : pal, g4 ? odd + 2 * np : odd};
+        const bool g4o = (f & FRANK_LINE_GRILLE4) != 0;
+        const uint16_t *tp[4] = {pal, odd ? odd : pal, odd && g4o ? odd + np : pal,
+                                 odd ? (g4o ? odd + 2 * np : odd) : pal};
+        const uint32_t lv[4] = {0, mk & 3u, mk >> 2 & 3u, mk >> 4 & 3u};
+        const bool g4 = odd ? g4o : lv[2] != 0 || lv[3] != lv[1];
+#define CRT_COL(i) frank_mask_colour(crt_stage(cm, tc[i], f), lvc)
         for (uint32_t c = 0; c < 4; c++) {
             const uint16_t *tc = tp[c];
             uint8_t *lc = m->l.lut[c];
-            const uint32_t sh = c & 1 ? 8 : 0;
+            const uint32_t sh = c & 1 ? 8 : 0, lvc = lv[c];
             if (colour == FRANK_VGA_DITHER4) {
                 const uint16_t *g = m->t.q.gb[y & 3][c >> 1 & 1], *r = m->t.q.r[y & 3][c >> 1 & 1];
                 for (uint32_t i = 0; i < n; i++) {
-                    const uint32_t v = dim(tc[i], f);
+                    const uint32_t v = CRT_COL(i);
                     lc[i] = (uint8_t)((g[v & 0xff] | r[v >> 8 & 15]) >> sh);
                 }
             } else {
                 const uint16_t *pp = m->t.pair[y & 1];
                 if (!g4) {   /* pitch 2: columns 2 and 3 are 0 and 1 again */
                     uint8_t *l2 = m->l.lut[c + 2];
-                    for (uint32_t i = 0; i < n; i++) lc[i] = l2[i] = (uint8_t)(pp[dim(tc[i], f) & 0xfff] >> sh);
+                    for (uint32_t i = 0; i < n; i++) lc[i] = l2[i] = (uint8_t)(pp[CRT_COL(i) & 0xfff] >> sh);
                     if (c == 1) break;
                     continue;
                 }
-                for (uint32_t i = 0; i < n; i++) lc[i] = (uint8_t)(pp[dim(tc[i], f) & 0xfff] >> sh);
+                for (uint32_t i = 0; i < n; i++) lc[i] = (uint8_t)(pp[CRT_COL(i) & 0xfff] >> sh);
             }
         }
+#undef CRT_COL
         return;
     }
 #endif
@@ -410,6 +441,7 @@ static void VGA_O2 __not_in_flash_func(render)(uint8_t *d, uint32_t y) {
     ln.xscale = 2;
     ln.flags = 0;
     ln.pal_n = 0;
+    ln.mask = 0;
     line_fn((uint32_t)w->src_y + rel / w->yscale, rel % w->yscale, &ln);
     const bool scale_ok = ln.xscale == 1 ? SC1 : ln.xscale == 2 ? SC2 : ln.xscale == 3 ? FRANK_VGA_SCALES & 4
                         : ln.xscale == 4 ? FRANK_VGA_SCALES & 8 : ln.xscale == FRANK_XSCALE_3_2 ? FRANK_VGA_SCALES & 16 : 0;
@@ -451,6 +483,28 @@ static void VGA_O2 __not_in_flash_func(render)(uint8_t *d, uint32_t y) {
             }
         } else if (!(FRANK_VGA_FORMATS & 0xc)) {
             /* no direct formats built */
+#if FRANK_VIDEO_MASK
+        } else if (ln.mask || cmix) {
+            /* a direct line through the colour mix, the DIM flags and the
+             * mask: a source pixel's two columns (0, 1 or 2, 3 of each four)
+             * each its level, the left one's pin byte and the right one's */
+            const uint32_t *const cm = cmix;
+            const uint32_t mk = ln.mask, ph0 = sx >> 1 & 1;
+            const uint32_t lv[2][2] = {{0, mk & 3u}, {mk >> 2 & 3u, mk >> 4 & 3u}};
+            const uint32_t yy = y & 3;
+            const uint16_t *pp = m->t.pair[y & 1];
+            for (uint32_t i = 0; i < cnt; i++) {
+                const uint32_t c = crt_stage(cm, src_px(&ln, s + i), f);
+                const uint32_t ph = (ph0 + i) & 1;
+                const uint32_t a = frank_mask_colour(c, lv[ph][0]), b = frank_mask_colour(c, lv[ph][1]);
+                if (colour == FRANK_VGA_DITHER4) {
+                    const uint16_t *g = m->t.q.gb[yy][ph], *r = m->t.q.r[yy][ph];
+                    d16[i] = (uint16_t)(((g[a & 0xff] | r[a >> 8 & 15]) & 0x00ff) | ((g[b & 0xff] | r[b >> 8 & 15]) & 0xff00));
+                } else {
+                    d16[i] = (uint16_t)((pp[a & 0xfff] & 0x00ff) | (pp[b & 0xfff] & 0xff00));
+                }
+            }
+#endif
         } else if (colour == FRANK_VGA_DITHER4) {
             const uint32_t yy = y & 3, cp0 = sx >> 1 & 1;
             const uint16_t *ga = m->t.q.gb[yy][cp0], *gb = m->t.q.gb[yy][cp0 ^ 1];

@@ -111,7 +111,12 @@ static int tables_check(bool snap, uint32_t tab_r[16][4], uint32_t tab_gb[256][4
 
 /* ---- the plain encoder: a line's output pixels, then its slots ---- */
 /* the line's colour at source pixel k, as tl_active must see it */
+static uint32_t raw_colour(const frank_line_t *ln, const uint16_t *frame_pal, uint32_t k);
 static uint32_t src_colour(const frank_line_t *ln, const uint16_t *frame_pal, uint32_t k) {
+    return tl_dim(raw_colour(ln, frame_pal, k), ln->flags);
+}
+/* the same before the DIM flags (the colour mix comes first) */
+static uint32_t raw_colour(const frank_line_t *ln, const uint16_t *frame_pal, uint32_t k) {
     const uint16_t *pal = ln->pal ? ln->pal : frame_pal;
     uint32_t c;
     switch (ln->fmt) {
@@ -123,7 +128,7 @@ static uint32_t src_colour(const frank_line_t *ln, const uint16_t *frame_pal, ui
         c = ((s >> 1) & 0xf) << 8 | ((s >> 6) & 0xf) << 4 | ((s >> 11) & 0xf);
     }
     }
-    return tl_dim(c, ln->flags);
+    return c;
 }
 
 /* whether a pair of source pixels a, b may share a mixed slot in this build */
@@ -168,7 +173,11 @@ static int lut_check(const uint32_t tab_r[16][4], const uint32_t tab_gb[256][4],
     tl_layout(&t, &tm);
     tl_fixed(&t, true, true, terc4);
     for (int i = 0; i < 256; i++) frame_pal[i] = (uint16_t)(rnd() & 0xfff);
-    int lines = 0, refused = 0, paired = 0, grilled = 0;
+    int lines = 0, refused = 0, paired = 0, grilled = 0, masked = 0;
+    /* a colour mix: fields of at most 340 a table, so a sum stays under 1024 */
+    static uint32_t cmix[48];
+    for (int i = 0; i < 48; i++) cmix[i] = (rnd() % 341) << 20 | (rnd() % 341) << 10 | (rnd() % 341);
+    (void)cmix;   /* a build without the mask */
     for (int n = 0; n < rounds; n++, lines++) {
         frank_line_t ln;
         memset(&ln, 0, sizeof ln);
@@ -209,6 +218,16 @@ static int lut_check(const uint32_t tab_r[16][4], const uint32_t tab_gb[256][4],
             if (n & 128) ln.flags |= FRANK_LINE_GRILLE4;
             grilled += gr;
         }
+        /* the column mask and the colour mix: x1, x2 and x4 lines of any
+         * format without a grille, a quarter of them each and both
+         * (a build without FRANK_VIDEO_MASK gets the mask too, and must ignore it) */
+        if (n & 256) ln.mask = (uint8_t)(rnd() & 0x3f);
+        bool mk = false;
+#if TL_MASK
+        t.mix = (n & 512) ? cmix : NULL;
+        mk = (ln.mask || t.mix) && !gr && (ln.xscale == 1 || ln.xscale == 2 || ln.xscale == 4);
+        masked += mk;
+#endif
         /* the window: x and w even in the active area, src_x even */
         frank_window_t w;
         memset(&w, 0, sizeof w);
@@ -265,13 +284,24 @@ static int lut_check(const uint32_t tab_r[16][4], const uint32_t tab_gb[256][4],
                 const uint32_t col = 2u * (uint32_t)(t.L.pic_x + x);   /* the active area's column */
                 tmds_pair(want, (uint16_t)tl_dim(tp[col & 3][ix], ln.flags), (uint16_t)tl_dim(tp[(col + 1) & 3][ix], ln.flags),
                           tab_r, tab_gb, mix);
+            } else if (mk) {   /* each column: the mix, the DIM flags, its level */
+                const uint32_t bb = a != b && pair_ok(&ln, a, b) ? b : a;
+                const uint32_t col = 2u * (uint32_t)(t.L.pic_x + x);
+                uint32_t ma = raw_colour(&ln, frame_pal, a), mb = raw_colour(&ln, frame_pal, bb);
+#if TL_MASK
+                if (t.mix) ma = frank_colour_mix(cmix, ma), mb = frank_colour_mix(cmix, mb);
+#endif
+                ma = frank_mask_colour(tl_dim(ma, ln.flags), frank_mask_level(ln.mask, col));
+                mb = frank_mask_colour(tl_dim(mb, ln.flags), frank_mask_level(ln.mask, col + 1));
+                if (ma == mb) tmds_doubled(want, ma, tab_r, tab_gb);
+                else tmds_pair(want, (uint16_t)ma, (uint16_t)mb, tab_r, tab_gb, mix);
             } else if (a == b || ca == cb || !pair_ok(&ln, a, b)) tmds_doubled(want, ca, tab_r, tab_gb);
             else {
                 tmds_pair(want, (uint16_t)ca, (uint16_t)cb, tab_r, tab_gb, mix);
                 paired++;
             }
             /* a doubled colour from a pair of equal indices is one entry either way */
-            if (a != b && ca == cb && pair_ok(&ln, a, b)) {
+            if (!mk && a != b && ca == cb && pair_ok(&ln, a, b)) {
                 uint32_t alt[4];
                 tmds_pair(alt, (uint16_t)ca, (uint16_t)cb, tab_r, tab_gb, mix);
                 CHECK(!memcmp(alt, want, 16), "equal colours pair");
@@ -298,8 +328,8 @@ static int lut_check(const uint32_t tab_r[16][4], const uint32_t tab_gb[256][4],
         CHECK(t.n <= TL_PAGE, "line %d: %d entries", n, t.n);
 #endif
     }
-    printf("  %d lines, %d refused (a format or scale left out), %d mixed slots, %d with a grille\n", lines, refused,
-           paired, grilled);
+    printf("  %d lines, %d refused (a format or scale left out), %d mixed slots, %d with a grille, %d masked or mixed\n",
+           lines, refused, paired, grilled, masked);
     return lines;
 }
 
