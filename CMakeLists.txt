@@ -730,7 +730,10 @@ if(FRANK_USB_HOST STREQUAL "native" OR FRANK_USB_HOST STREQUAL "pio" OR FRANK_US
     # Pico-PIO-USB's endpoint pool: 20, not 32, at 188 bytes each (a hub, a
     # receiver, a keyboard and a pad take ~14; frank-duke3d on FN/Z0/AF ran
     # out of SRAM with TinyUSB 0.21's)
-    target_compile_definitions(frank_input INTERFACE PIO_USB_EP_POOL_CNT=20)
+    # ...and the 160-byte encoded packet out of the endpoint: 4 shared by the
+    # transmits pending (one control transfer at a time in TinyUSB, the rest are
+    # OUT endpoints), 2.5 KB of SRAM less
+    target_compile_definitions(frank_input INTERFACE PIO_USB_EP_POOL_CNT=20 PIO_USB_TX_BUF_CNT=4)
     if(FRANK_USB_HOST STREQUAL "pio")
         target_compile_definitions(frank_input INTERFACE FRANK_USB_HOST=2 CFG_TUH_RPI_PIO_USB=1
             PIO_USB_DP_PIN=${FRANK_BOARD_PIO_USB_DP} PIO_USB_PIO=${FRANK_BOARD_PIO_PIO_USB})

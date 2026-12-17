@@ -22,6 +22,54 @@
 #include "hardware/gpio.h"
 #if CFG_TUH_RPI_PIO_USB
 #include "pio_usb.h"
+#if CFG_TUH_RPI_PIO_USB && !PICO_RP2040
+#include "pio_usb_ll.h"   /* PIO_USB_ROOT_PORT */
+#include "hardware/irq.h"
+#include "hardware/timer.h"
+#include "hardware/structs/timer.h"
+/* The PIO-USB frame (the SOF and the frame's transactions) from a timer alarm
+ * of its own, the handler in SRAM, above the other timers' priority - not from
+ * the SDK's alarm pool. That dispatcher is flash code behind interrupts of its
+ * own priority: in a firmware whose XIP cache is kept busy (pico-amiga: the
+ * guest's RAM is PSRAM on the same cache, and a 1 kHz audio alarm beside it)
+ * the SOF came tens of microseconds early or late from one frame to the next.
+ * A device on the port itself does not mind; a hub times the end of the frame
+ * from the SOFs, saw the device behind it answer across that point and
+ * disabled its port about a second after the device was configured (Z0, a
+ * 214b:7250 hub: port status 0x0101, C_PORT_ENABLE). TIMER1: alarm 0 is the
+ * stall watch, 1 the profiler, 3 the flash keep-alive (frank_input.c), whose
+ * BASEPRI 0x20 holds this one off while the flash is written.
+ *
+ * With a device on the port the alarm comes USB_FRAME_LEAD_US before the frame
+ * and the handler waits for the timer's tick: the interrupt's own latency (an
+ * instruction held by a PSRAM or flash read, a section with interrupts off)
+ * stays out of the SOF's time. 1% of the core, and only then. */
+#define USB_FRAME_ALARM 2
+#define USB_FRAME_IRQ TIMER1_IRQ_2
+#define USB_FRAME_LEAD_US 10u
+static uint32_t usb_frame_target;   /* the next frame's time */
+
+static void __not_in_flash_func(usb_frame_isr)(void) {
+    timer1_hw->intr = 1u << USB_FRAME_ALARM;
+    const uint32_t t = usb_frame_target;
+    const uint32_t lead = PIO_USB_ROOT_PORT(0)->connected ? USB_FRAME_LEAD_US : 0u;
+    usb_frame_target += 1000u;
+    if ((int32_t)(usb_frame_target - lead - timer1_hw->timerawl) <= 100) usb_frame_target = timer1_hw->timerawl + 1000u;
+    timer1_hw->alarm[USB_FRAME_ALARM] = usb_frame_target - lead;
+    while ((int32_t)(timer1_hw->timerawl - t) < 0) continue;   /* at most the lead */
+    pio_usb_host_frame();
+}
+
+static void usb_frame_start(void) {
+    irq_set_exclusive_handler(USB_FRAME_IRQ, usb_frame_isr);
+    irq_set_priority(USB_FRAME_IRQ, 0x40);
+    usb_frame_target = timer1_hw->timerawl + 1000u;
+    timer1_hw->intr = 1u << USB_FRAME_ALARM;
+    hw_set_bits(&timer1_hw->inte, 1u << USB_FRAME_ALARM);
+    timer1_hw->alarm[USB_FRAME_ALARM] = usb_frame_target;
+    irq_set_enabled(USB_FRAME_IRQ, true);
+}
+#endif
 #endif
 #include "usbhid.h"
 #include "hid_rip.h"
@@ -1034,6 +1082,9 @@ void usbhid_init(void) {
     int ch = dma_claim_unused_channel(true);
     dma_channel_unclaim(ch);
     pio_cfg.tx_ch = (uint8_t)ch;
+#if !PICO_RP2040
+    pio_cfg.skip_alarm_pool = true;   /* usb_frame_start() below */
+#endif
     tuh_configure(BOARD_TUH_RHPORT, TUH_CFGID_RPI_PIO_USB_CONFIGURATION, &pio_cfg);
     printf("USB host on PIO-USB: D+ GPIO%d, D- GPIO%d, PIO%d\n", PIO_USB_DP_PIN, PIO_USB_DP_PIN + 1, PIO_USB_PIO);
 #endif
@@ -1044,6 +1095,9 @@ void usbhid_init(void) {
 #endif
     // Initialize TinyUSB Host
     host_init(BOARD_TUH_RHPORT);
+#if CFG_TUH_RPI_PIO_USB && !PICO_RP2040
+    usb_frame_start();
+#endif
 
     // Clear state
     memset(&prev_kbd_report, 0, sizeof(prev_kbd_report));
