@@ -340,6 +340,7 @@ static uint32_t be_build_us(void) { return 0; }   /* the line IRQ builds: not co
 static uint32_t be_formats(void) { return vga_scan_formats(); }
 static bool be_pump(void) { return false; }
 static bool be_snap(bool on) { return !on; }
+static bool be_colour_mix(const uint32_t *mix) { return vga_scan_set_colour_mix(mix); }
 static void *be_spare(uint32_t size) {
     (void)size;
     return NULL;
@@ -861,6 +862,7 @@ static uint32_t be_formats(void) {
 }
 static bool __not_in_flash_func(be_pump)(void) { return tft_pump(); }
 static bool be_snap(bool on) { return !on; }
+static bool be_colour_mix(const uint32_t *mix) { return mix == NULL; }
 static void *be_spare(uint32_t size) {
     (void)size;
     return NULL;
@@ -1205,6 +1207,179 @@ static inline void __not_in_flash_func(fill_words)(uint16_t *d, uint32_t from, u
 }
 
 
+#if FRANK_VIDEO_MASK
+/* The column mask (frank_line_t.mask) and the colour mix. A masked line is
+ * built pixel by pixel with no DMA doubling, so what a pixel costs decides
+ * whether the line is ready in time (a 720-pixel line at 252 MHz is 8600
+ * cycles): every sum that can be is in a table.
+ *   crt_map[0]  every colour through the mix (the identity without one)
+ *   crt_map[1]  the same through the DIM flags, for the kind of dimming the
+ *               lines use (crt_dim_kind); remade a part a dimmed line when
+ *               the kind or the mix changes, those lines undimmed meanwhile
+ *   crt_pal     a palette line's colours by output column mod 4, kept while
+ *               the palette, the flags and the mask stay (crt_pal_raw); a
+ *               set for the plain lines and one for the dimmed */
+static uint16_t crt_map[2][4096];
+static uint16_t crt_pal[2][4][256];     /* [1]: the dimmed lines' (Scanlines: every other line) */
+static uint16_t crt_pal_raw[2][256];
+static uint32_t crt_pal_key[2] = {~0u, ~0u};
+static volatile bool crt_mixed;
+static volatile uint32_t crt_gen;        /* bumped when crt_map[0] changes */
+static uint32_t crt_dim_gen, crt_dim_kind, crt_dim_n;   /* crt_map[1]: of which map and flags, entries done */
+static bool be_colour_mix(const uint32_t *mix) {
+    crt_mixed = mix != NULL;
+    for (uint32_t c = 0; c < 4096; c++) crt_map[0][c] = (uint16_t)(mix ? frank_colour_mix(mix, c) : c);
+    crt_gen++;
+    return true;
+}
+static void crt_map_init(void) {
+    if (!crt_gen) be_colour_mix(NULL);
+}
+
+static inline uint32_t crt_dim(uint32_t c, uint32_t kind) {   /* DIMMED below */
+    return ((c >> 1) & 0x777u) + (kind == FRANK_LINE_DIM ? (c >> 2) & 0x333u : 0);
+}
+#define CRT_DIM_STEP 256u   /* entries of crt_map[1] a line */
+
+/* n output pixels at p of a line at x1, x2 or x4, from source pixel k (reps
+ * of it still to come, nxt of each one after); left: p's column in the
+ * active area. Each colour through the mix, the DIM flags and its column's
+ * level. */
+static void __attribute__((noinline)) __not_in_flash_func(crt_line)(uint16_t *p, uint32_t n, const frank_line_t *ln,
+                                                                   uint32_t k, uint32_t reps, uint32_t nxt,
+                                                                   uint32_t left) {
+    static const uint16_t part[4] = {0, 0x111, 0x333, 0x777};
+    const uint32_t kind = ln->flags & FRANK_LINE_DIM2 ? FRANK_LINE_DIM2 : ln->flags & FRANK_LINE_DIM;
+    uint32_t ms[4], mp[4];   /* the level of pixel i, by i & 3: c - ((c >> ms) & mp) */
+    for (uint32_t j = 0; j < 4; j++) {
+        const uint32_t lv = frank_mask_level(ln->mask, left + j);
+        ms[j] = 4u - lv;
+        mp[j] = part[lv];
+    }
+#define CRT_PUT(c, j) ((c) - (((c) >> ms[j]) & mp[j]))
+    uint32_t i = 0;
+    if (ln->fmt == FRANK_PX_PAL8 || ln->fmt == FRANK_PX_PAL4) {
+        const bool p4 = ln->fmt == FRANK_PX_PAL4;
+        const uint16_t *pal = ln->pal ? ln->pal : pal12;
+        const uint32_t np = p4 ? 16 : ln->pal_n ? ln->pal_n : 256;
+        const uint8_t *src = ln->px;
+        /* the palette's four columns, unless they are the last line's */
+        const uint32_t key = np | kind << 12 | (uint32_t)ln->mask << 16 | (left & 3) << 24 | (crt_gen & 0x3f) << 26;
+        const uint32_t set = kind ? 1 : 0;
+        uint16_t (*const tp)[256] = crt_pal[set];
+        uint16_t *const raw = crt_pal_raw[set];
+        bool same = key == crt_pal_key[set];
+        for (uint32_t e = 0; same && e < np; e++) same = pal[e] == raw[e];
+        if (!same) {
+            crt_pal_key[set] = key;
+            for (uint32_t e = 0; e < np; e++) {
+                uint32_t c = crt_map[0][(raw[e] = pal[e]) & 0xfff];
+                if (kind) c = crt_dim(c, kind);
+                tp[0][e] = (uint16_t)CRT_PUT(c, 0);
+                tp[1][e] = (uint16_t)CRT_PUT(c, 1);
+                tp[2][e] = (uint16_t)CRT_PUT(c, 2);
+                tp[3][e] = (uint16_t)CRT_PUT(c, 3);
+            }
+        }
+        if (nxt == 1 && !((uintptr_t)p & 2) && (!p4 || !(k & 1))) {   /* x1: a word a pair */
+            uint32_t *q = (uint32_t *)p;
+            const uint16_t *const t0 = tp[0], *const t1 = tp[1], *const t2 = tp[2], *const t3 = tp[3];
+            if (!p4) {
+                const uint8_t *s = src + k;
+                for (; i + 4 <= n; i += 4, s += 4, q += 2) {
+                    q[0] = (uint32_t)t0[s[0]] | (uint32_t)t1[s[1]] << 16;
+                    q[1] = (uint32_t)t2[s[2]] | (uint32_t)t3[s[3]] << 16;
+                }
+            } else {
+                const uint8_t *s = src + (k >> 1);
+                for (; i + 4 <= n; i += 4, s += 2, q += 2) {
+                    const uint32_t b0 = s[0], b1 = s[1];
+                    q[0] = (uint32_t)t0[b0 >> 4] | (uint32_t)t1[b0 & 15] << 16;
+                    q[1] = (uint32_t)t2[b1 >> 4] | (uint32_t)t3[b1 & 15] << 16;
+                }
+            }
+            k += i;
+        }
+        for (; i < n; i++) {
+            const uint32_t ix = p4 ? (uint32_t)(src[k >> 1] >> ((k & 1) ? 0 : 4)) & 15u : src[k];
+            p[i] = tp[i & 3][ix];
+            if (--reps == 0) k++, reps = nxt;
+        }
+        return;
+    }
+    /* a direct line: the map of its dimming (crt_map[1] once it is whole) */
+    const uint16_t *map = crt_map[0];
+    if (kind) {
+        const uint32_t gen = crt_gen;
+        if (crt_dim_gen != gen || crt_dim_kind != kind) crt_dim_gen = gen, crt_dim_kind = kind, crt_dim_n = 0;
+        if (crt_dim_n < 4096) {
+            const uint32_t to = crt_dim_n + CRT_DIM_STEP;
+            for (uint32_t c = crt_dim_n; c < to; c++) crt_map[1][c] = (uint16_t)crt_dim(crt_map[0][c], kind);
+            crt_dim_n = to;
+        }
+        if (crt_dim_n >= 4096) map = crt_map[1];
+    }
+    const uint16_t *src = ln->px;
+    const bool r555 = ln->fmt == FRANK_PX_RGB555;   /* BGR555 (R in bits 4:0) */
+#define CRT_COL(k) ((uint32_t)map[r555 ? ((src[k] >> 1) & 0xfu) << 8 | ((src[k] >> 6) & 0xfu) << 4 | ((src[k] >> 11) & 0xfu) : src[k] & 0xfffu])
+    if (!r555 && nxt <= 2) {
+        /* RGB444 at x1 and x2, a word a pair of output pixels: up to a word
+         * boundary that starts a source pixel, then the bulk */
+        uint32_t c = CRT_COL(k);
+        for (; i < n && (((uintptr_t)(p + i) & 2) || reps != nxt); i++) {
+            p[i] = (uint16_t)CRT_PUT(c, i & 3);
+            if (--reps == 0) k++, c = CRT_COL(k), reps = nxt;
+        }
+        /* a word is two columns: where they share a level (or one is full)
+         * the pair is masked in one go, the two halves apart otherwise */
+        const uint32_t s0 = ms[i & 3], s1 = ms[(i + 1) & 3], s2 = ms[(i + 2) & 3], s3 = ms[(i + 3) & 3];
+        const uint32_t p0 = mp[i & 3], p1 = mp[(i + 1) & 3], p2 = mp[(i + 2) & 3], p3 = mp[(i + 3) & 3];
+        const bool one0 = !p0 || !p1 || s0 == s1, one1 = !p2 || !p3 || s2 == s3;
+        const uint32_t sa = p0 ? s0 : s1, pa = p0 | p1 << 16, sb = p2 ? s2 : s3, pb = p2 | p3 << 16;
+        uint32_t *q = (uint32_t *)(p + i);
+        const uint16_t *s = src + k;
+        const uint32_t i0 = i;
+#define CRT_ONE(x, y, sh, pp, w) (w = (x) | (y) << 16, w - ((w >> sh) & pp))
+#define CRT_TWO(x, y, sl, pl, sh, ph) (((x) | (y) << 16) - ((((x) >> sl) & pl) | (((y) >> sh) & ph) << 16))
+#define CRT_WORDS(d, W0, W1)                                                               \
+    for (; i + 4 <= n; i += 4, s += 2 + 2 * d, q += 2) {                                   \
+        const uint32_t a = map[s[0] & 0xfffu], b = map[s[d] & 0xfffu];                     \
+        const uint32_t c2 = map[s[1 + d] & 0xfffu], e = map[s[1 + 2 * d] & 0xfffu];        \
+        uint32_t w;                                                                        \
+        (void)w;                                                                           \
+        q[0] = W0;                                                                         \
+        q[1] = W1;                                                                         \
+    }
+        /* d: 0 at x2 (a word is one source pixel), 1 at x1 (two) */
+#define CRT_BULK(d)                                                                        \
+    do {                                                                                   \
+        if (one0 && one1) CRT_WORDS(d, CRT_ONE(a, b, sa, pa, w), CRT_ONE(c2, e, sb, pb, w))         \
+        else if (one0) CRT_WORDS(d, CRT_ONE(a, b, sa, pa, w), CRT_TWO(c2, e, s2, p2, s3, p3))       \
+        else if (one1) CRT_WORDS(d, CRT_TWO(a, b, s0, p0, s1, p1), CRT_ONE(c2, e, sb, pb, w))       \
+        else CRT_WORDS(d, CRT_TWO(a, b, s0, p0, s1, p1), CRT_TWO(c2, e, s2, p2, s3, p3))            \
+    } while (0)
+        if (nxt == 2) CRT_BULK(0);
+        else CRT_BULK(1);
+#undef CRT_BULK
+#undef CRT_WORDS
+#undef CRT_ONE
+#undef CRT_TWO
+        k += (i - i0) >> (nxt == 2 ? 1 : 0);
+    }
+    if (i < n) {
+        uint32_t c = CRT_COL(k);
+        for (; i < n; i++) {
+            p[i] = (uint16_t)CRT_PUT(c, i & 3);
+            if (--reps == 0) k++, c = CRT_COL(k), reps = nxt;
+        }
+    }
+#undef CRT_COL
+#undef CRT_PUT
+}
+#else
+static bool be_colour_mix(const uint32_t *mix) { return mix == NULL; }
+#endif
+
 static void __not_in_flash_func(on_line_built)(uint32_t out_line, psxv_line_t *line) {
     static frank_line_t last;
     static uint32_t last_line = ~0u, last_row;
@@ -1226,6 +1401,8 @@ static void __not_in_flash_func(on_line_built)(uint32_t out_line, psxv_line_t *l
     ln.fmt = FRANK_PX_PAL8;
     ln.xscale = 2;
     ln.flags = 0;
+    ln.pal_n = 0;
+    ln.mask = 0;
     if (line_fn) line_fn(row, sub, &ln);
     else rows_as_lines(row, sub, &ln);
     if (!ln.px || !ln.w || !ln.xscale) {
@@ -1235,7 +1412,7 @@ static void __not_in_flash_func(on_line_built)(uint32_t out_line, psxv_line_t *l
     /* the line just built, again (a row's next output line): the same buffer */
     if (out_line == last_line + 1 && row == last_row && ln.px == last.px && ln.pal == last.pal &&
         ln.pal_odd == last.pal_odd && ln.w == last.w && ln.fmt == last.fmt && ln.xscale == last.xscale &&
-        ln.flags == last.flags) {
+        ln.flags == last.flags && ln.mask == last.mask) {
         line->pixels = last_px;
         line->mode = last_mode;
         last_line = out_line;
@@ -1245,7 +1422,13 @@ static void __not_in_flash_func(on_line_built)(uint32_t out_line, psxv_line_t *l
     /* doubled lines in an even window go out as 16-bit DMA (half the pixels
      * to build, as the common mode); anything else pixel by pixel */
     const bool grille = FRANK_VIDEO_GRILLE && ln.pal_odd && (ln.fmt == FRANK_PX_PAL8 || ln.fmt == FRANK_PX_PAL4);
-    const bool dbl = !grille && ln.xscale == 2 && !((w->x | w->w | w->src_x) & 1);
+    /* the column mask and the colour mix: crt_line, pixel by pixel */
+#if FRANK_VIDEO_MASK
+    const bool crt = !grille && (ln.mask || crt_mixed) && (ln.xscale == 1 || ln.xscale == 2 || ln.xscale == 4);
+#else
+    enum { crt = 0 };
+#endif
+    const bool dbl = !grille && !crt && ln.xscale == 2 && !((w->x | w->w | w->src_x) & 1);
     const uint32_t sh = dbl ? 1 : 0;   /* output pixels per built pixel, as a shift */
     if (!dbl && h_active > LINE_W) {   /* FRANK_VIDEO_MAX_W: no native lines that wide */
         line->pixels = border_line;
@@ -1399,6 +1582,12 @@ static void __not_in_flash_func(on_line_built)(uint32_t out_line, psxv_line_t *l
             }                                                                            \
         }                                                                                \
     } while (0)
+#if FRANK_VIDEO_MASK
+    if (crt) {
+        if (ln.fmt > FRANK_PX_RGB555) fill_words(dst, left, left + n, border);
+        else crt_line(p, n, &ln, k, reps, nxt, left);
+    } else
+#endif
     switch (ln.fmt) {
     case FRANK_PX_PAL8: {
         const uint8_t *src = ln.px;
@@ -1462,6 +1651,9 @@ static void engage_builder(void) {
     builder = true;
     fill_border();
     psxv_set_pixel_format(PSXV_FMT_RGB444);
+#if FRANK_VIDEO_MASK
+    crt_map_init();
+#endif
     psxv_set_line_callback(on_line_built);
 }
 
@@ -1844,6 +2036,8 @@ static void __not_in_flash_func(picture)(uint32_t l, uint32_t y, uint16_t *it, u
     ln.fmt = FRANK_PX_PAL8;
     ln.xscale = 2;
     ln.flags = 0;
+    ln.pal_n = 0;
+    ln.mask = 0;
     if (line_fn) line_fn(row, sub, &ln);
     else rows_as_lines(row, sub, &ln);
     if (!ln.px || !ln.w || !ln.xscale) {
@@ -1855,7 +2049,7 @@ static void __not_in_flash_func(picture)(uint32_t l, uint32_t y, uint16_t *it, u
      * (its page outlives this line with four pages and more: HDMI_LUT_LEAD) */
     if (TL_PAGES >= 4 && l == last_line + 1 && row == last_row && ln.px == last.px && ln.pal == last.pal &&
         ln.pal_odd == last.pal_odd && ln.w == last.w && ln.fmt == last.fmt && ln.xscale == last.xscale &&
-        ln.flags == last.flags) {
+        ln.flags == last.flags && ln.mask == last.mask) {
         const uint16_t *prev = hdmi_lut_items((slot + 3) & 3);
         memcpy(it + tl.L.blank, prev + tl.L.blank, (size_t)(tl.L.line - tl.L.blank) * 2);
         last_line = l;
@@ -2023,6 +2217,14 @@ static bool be_snap(bool on) {
         tl_set_border(&tl, window.border);
     }
     return true;
+}
+static bool be_colour_mix(const uint32_t *mix) {
+#if TL_MASK
+    tl.mix = mix;
+    return true;
+#else
+    return mix == NULL;
+#endif
 }
 static void *be_spare(uint32_t size) { return hdmi_lut_spare(size); }
 
@@ -2209,6 +2411,7 @@ uint32_t frank_video_build_us(void) { return be_build_us(); }
 bool frank_hdmi_audio_rate(uint32_t hz) { return be_audio_rate(hz); }
 bool __not_in_flash_func(frank_video_pump)(void) { return be_pump(); }
 bool frank_video_set_colour_snap(bool on) { return be_snap(on); }
+bool frank_video_set_colour_mix(const uint32_t *mix) { return be_colour_mix(mix); }
 void *frank_video_spare(uint32_t size) { return be_spare(size); }
 int frank_video_vb(void) { return BE_VB; }
 
@@ -2276,6 +2479,7 @@ bool frank_video_set_colour_snap(bool on) {
     (void)on;
     return false;
 }
+bool frank_video_set_colour_mix(const uint32_t *mix) { return mix == NULL; }
 void *frank_video_spare(uint32_t size) {
     (void)size;
     return NULL;

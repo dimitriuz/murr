@@ -286,6 +286,14 @@ enum {
 #ifndef FRANK_VIDEO_GRILLE
 #define FRANK_VIDEO_GRILLE 0
 #endif
+/* FRANK_VIDEO_MASK=1 (a compile definition): the lines' column mask
+ * (frank_line_t.mask) and the colour mix (frank_video_set_colour_mix) are
+ * taken, on lines of any format; 0, the default, ignores both and keeps the
+ * SRAM they cost (about 1 KB on VGA, 2 KB on the LUT; 26 KB on HSTX, where
+ * a masked line's sums are tables: two 4096-colour maps, palettes a column). */
+#ifndef FRANK_VIDEO_MASK
+#define FRANK_VIDEO_MASK 0
+#endif
 
 /* The timing of mode m on back-end vb at clk_sys mhz (252, 378, 504, 540, 630);
  * false when that back-end cannot make it at that clock. HSTX: the pixel
@@ -385,7 +393,30 @@ typedef struct {
     uint8_t  flags;          /* FRANK_LINE_* */
     uint8_t  pal_n;          /* PAL8: the palette entries the line uses, 1..255 (0: all
                                 256); VGA turns only these into pin bytes each line */
+    uint8_t  mask;           /* 0, or a CRT's column mask on a line of any format, at
+                                x1, x2 or x4: how dark the output columns 1, 2 and 3
+                                of each four are (bits 1:0, 3:2, 5:4; column 0 is
+                                full): 0 full, 1 to 7/8, 2 to 3/4, 3 to 1/2
+                                (FRANK_MASK, frank_mask_colour). Columns count from
+                                the active area's left edge. On top of the DIM flags
+                                and after the colour mix; a line with pal_odd shows
+                                that instead. A palette line's entries are worked
+                                out each line (pal_n keeps that short). HSTX's line
+                                builder, the LUT and VGA (not PWM), in a firmware built with
+                                FRANK_VIDEO_MASK=1; elsewhere the line shows
+                                unmasked */
 } frank_line_t;
+/* frank_line_t.mask from the levels (0..3) of columns 1, 2 and 3 */
+#define FRANK_MASK(c1, c2, c3) ((uint8_t)((c1) | (c2) << 2 | (c3) << 4))
+/* colour c (0x0RGB) at mask level lvl: each channel less its 1/8, 1/4 or 1/2 */
+static inline uint32_t frank_mask_colour(uint32_t c, uint32_t lvl) {
+    static const uint16_t part[4] = {0, 0x111, 0x333, 0x777};
+    return c - ((c >> (4u - (lvl & 3u))) & part[lvl & 3u]);
+}
+/* the level of output column col (from the active area's left edge) in mask */
+static inline uint32_t frank_mask_level(uint32_t mask, uint32_t col) {
+    return (col & 3u) ? (mask >> (2u * ((col & 3u) - 1u))) & 3u : 0u;
+}
 #define FRANK_XSCALE_3_2 15   /* x1.5: the pattern a, a, b per two source pixels */
 
 /* Source row `row` (src_y + the line's row), `sub` = which of its yscale
@@ -463,6 +494,26 @@ bool frank_video_pump(void);
  * time (the tables are remade: a frame may flicker). false where the
  * hardware makes the characters (HSTX) and there is nothing to snap. */
 bool frank_video_set_colour_snap(bool on);
+/* A colour stage behind the lines (a CRT's gamma, phosphor tint and black
+ * level, a firmware's own correction): a curve a channel and a 3x3 mix, as
+ * three tables of 16 words - mix[0..15] by the red nibble, [16..31] by the
+ * green, [32..47] by the blue. A word holds what that input gives each
+ * output channel, in 1/64 of a 4-bit step: red in bits 29:20, green in
+ * 19:10, blue in 9:0; the three words of a colour are added and each field's
+ * top four bits are the output (frank_colour_mix), so a field's sum must
+ * stay under 1024 - a constant (a black level, the 32 that rounds) goes
+ * into one table's entries. Every colour of a line (a palette's entry, a
+ * direct pixel) goes through it, before the DIM flags and the mask. The
+ * tables stay the firmware's, in SRAM, while they are set; NULL: none. From
+ * the next line. After changing them call this again (HSTX works from a map
+ * it makes here; lines being built meanwhile take either value). The
+ * border and the common path are not mixed. false: not on this back-end, or
+ * not built in (FRANK_VIDEO_MASK). */
+bool frank_video_set_colour_mix(const uint32_t *mix);
+static inline uint32_t frank_colour_mix(const uint32_t *mix, uint32_t c) {
+    const uint32_t s = mix[c >> 8 & 15u] + mix[16u + (c >> 4 & 15u)] + mix[32u + (c & 15u)];
+    return (s >> 18 & 0xf00u) | (s >> 12 & 0x0f0u) | (s >> 6 & 0x00fu);
+}
 /* HDMI: the clock pair's pads. soft: 8 mA and a slow slew (the clock is the
  * board's strongest aggressor, next to a data pair: pico-speccy's Video >
  * HDMI > Clock drive, from m1p1 + Samsung S27AG300N); else 12 mA and a fast

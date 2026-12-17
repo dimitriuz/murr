@@ -103,6 +103,8 @@ bool fvh_frank_video_pump(void);
 bool fvv_frank_video_pump(void);
 bool fvh_frank_video_set_colour_snap(bool on);
 bool fvv_frank_video_set_colour_snap(bool on);
+bool fvh_frank_video_set_colour_mix(const uint32_t *mix);
+bool fvv_frank_video_set_colour_mix(const uint32_t *mix);
 void *fvh_frank_video_spare(uint32_t size);
 void *fvv_frank_video_spare(uint32_t size);
 void fvh_frank_video_tft_brightness(int level);
@@ -250,6 +252,11 @@ uint32_t frank_video_stalled_lines(void) { return is_vga() ? fvv_frank_video_sta
 uint32_t frank_video_build_us(void) { return is_vga() ? fvv_frank_video_build_us() : fvh_frank_video_build_us(); }
 bool __not_in_flash_func(frank_video_pump)(void) { return chosen == FRANK_VIDEO_OUTPUT_VGA ? fvv_frank_video_pump() : fvh_frank_video_pump(); }
 bool frank_video_set_colour_snap(bool on) { return is_vga() ? fvv_frank_video_set_colour_snap(on) : fvh_frank_video_set_colour_snap(on); }
+/* both sides take it: the tables are the firmware's, whichever output runs */
+bool frank_video_set_colour_mix(const uint32_t *mix) {
+    const bool h = fvh_frank_video_set_colour_mix(mix), v = fvv_frank_video_set_colour_mix(mix);
+    return is_vga() ? v : h;
+}
 void frank_video_tft_brightness(int level) {
     if (is_vga()) fvv_frank_video_tft_brightness(level);
     else fvh_frank_video_tft_brightness(level);

@@ -87,6 +87,12 @@
 #define TL_PAIRS    (TL_PER_LINE && FRANK_HDMI_LUT_PAIRS)
 #define TL_SCALES   (FRANK_HDMI_LUT_SCALES)
 #define TL_FORMATS  (FRANK_HDMI_LUT_FORMATS & (TL_DIRECT ? 0xf : 0x3))
+/* the column mask (frank_line_t.mask) and the colour mix: a page a line, a
+ * masked slot a pair (FRANK_VIDEO_MASK builds) */
+#define TL_MASK     (FRANK_VIDEO_MASK && TL_PER_LINE && FRANK_HDMI_LUT_PAIRS)
+/* the map's tags: 1..63, or with the mask the even ones (bit 0: a masked
+ * slot's phase, the columns 2 and 3 of each four) */
+#define TL_GEN_STEP (TL_MASK ? 2 : 1)
 
 /* the widest line (FRANK_VIDEO_MAX_W, at most the widest PIO row: 1440) */
 #define TL_MAX_W    (FRANK_VIDEO_MAX_W > 1440 ? 1440 : FRANK_VIDEO_MAX_W)
@@ -138,7 +144,14 @@ typedef struct {
     uint32_t terc[3][16][2];     /* TERC4 nibble -> pin words, per lane */
     uint8_t hs_lvl[2], vs_lvl[2];   /* the sync level by "in the pulse" */
     uint16_t border;             /* 0x0RGB */
-    uint16_t gen;                /* the map's tag: 1..63 */
+    uint16_t gen;                /* the map's tag: 1..63 (TL_GEN_STEP) */
+#if TL_MASK
+    const uint32_t *mix;         /* the colour mix (frank_colour_mix), or NULL */
+    uint8_t m_lv[2];             /* a masked line: the levels of a slot's two pixels
+                                    (left | right << 2), by the slot's phase */
+    uint8_t m_ph0, m_g4, m_sh;   /* slot 0's phase; 1: the phases differ; the scale's shift */
+    uint8_t m_flags;             /* the line's DIM flags */
+#endif
     int n;                       /* 1 page: entries used */
     const void *last_pal;        /* 1 page: the palette of the last line */
     uint16_t map[TL_KEYS];       /* colour / index / pair -> entry, tagged gen << 10 */
@@ -190,9 +203,10 @@ static inline void tl_window(tl_t *t, const frank_window_t *w) {
 }
 
 static inline void tl_reset(tl_t *t) {
-    if (++t->gen == 64) {   /* tags wrapped: forget every entry */
+    t->gen = (uint16_t)(t->gen + TL_GEN_STEP);
+    if (t->gen >= 64) {   /* tags wrapped: forget every entry */
         memset(t->map, 0, sizeof t->map);
-        t->gen = 1;
+        t->gen = TL_GEN_STEP;
     }
     t->n = 0;
 }
@@ -212,7 +226,7 @@ static inline void tl_init(tl_t *t, tl_entry_t *lut, const uint32_t tab_r[16][4]
     t->tab_mix = tab_mix;
     for (int lane = 0; lane < 3; lane++)
         for (int n = 0; n < 16; n++) tmds_lane_words(lane, terc4[n], t->terc[lane][n]);
-    t->gen = 1;
+    t->gen = TL_GEN_STEP;
     t->L = (tl_layout_t){416, 6, 38, 56, 0, 360, 0};
 }
 
@@ -566,6 +580,90 @@ static const tl_grille_fn tl_grille[2] = {TL_G_PAL8, TL_G_PAL4};
 #else
 #define TL_GRILLE 0
 #endif
+/* The column mask (frank_line_t.mask) and the colour mix, on x1, x2 and x4
+ * lines of any format, a page a line. A slot's two output pixels are the
+ * columns 0, 1 or 2, 3 of each four (its phase, from the active area's left
+ * edge): each its source pixel's colour through the mix, the DIM flags and
+ * its column's level, the two encoded as a pair where they differ. The key
+ * is the plain kernels' (an index, a direct colour, a pair of indices); the
+ * phase is bit 0 of the map's tag, so a key met at the other phase is
+ * encoded again, into the next entry: a page is a slot an entry, never
+ * full. keys / curs: the last key of each phase (a run of one colour under
+ * a pitch-4 mask alternates them). */
+#if TL_MASK
+TL_FN void tl_enc_mask(tl_t *t, uint32_t cur, uint32_t a, uint32_t b, uint32_t lv) {
+    const uint32_t *const mx = t->mix;
+    if (mx) a = frank_colour_mix(mx, a), b = frank_colour_mix(mx, b);
+    a = frank_mask_colour(tl_dim(a, t->m_flags), lv & 3u);
+    b = frank_mask_colour(tl_dim(b, t->m_flags), lv >> 2 & 3u);
+    if (a == b) tl_enc(t, cur, a);
+    else tl_enc_pair(t, cur, a, b);
+}
+#define TL_KERNEL_M(NAME, IDX, COL, PAIR_IDX)                                                      \
+    TL_FN int NAME(tl_t *t, uint16_t *dst, int w, const void *px, const uint16_t *pal, uint32_t o, \
+                   uint32_t base) {                                                                \
+        uint16_t *const map = t->map;                                                              \
+        const uint32_t tag0 = (uint32_t)t->gen << 10, sh = t->m_sh, g4 = t->m_g4, ph0 = t->m_ph0;  \
+        uint32_t keys[2] = {0xFFFFFFFFu, 0xFFFFFFFFu}, curs[2] = {0, 0};                           \
+        int n = 0;                                                                                 \
+        (void)pal;                                                                                 \
+        for (int s = 0; s < w; s++) {                                                              \
+            const uint32_t p = o + 2u * (uint32_t)s;                                               \
+            const uint32_t a = p >> sh, b = (p + 1u) >> sh;                                        \
+            const uint32_t ia = IDX(a), ix = a == b ? ia : IDX(b);                                 \
+            const uint32_t ib = !(PAIR_IDX) || (ia | ix) + 1u > (uint32_t)(PAIR_IDX) ? ia : ix;    \
+            const uint32_t ph = (ph0 + (uint32_t)s) & g4;                                          \
+            const uint32_t k_ = ia == ib ? ia : TL_PAIR_BASE + ia * (uint32_t)(PAIR_IDX) + ib;     \
+            if (k_ != keys[ph]) {                                                                  \
+                const uint32_t tag = tag0 | ph << 10;                                              \
+                uint32_t m_ = map[k_];                                                             \
+                keys[ph] = k_;                                                                     \
+                if ((m_ ^ tag) >= 0x400u) {                                                        \
+                    if (n >= TL_PAGE) {                                                            \
+                        tl_fill(dst, s, w, TL_E_BORDER);                                           \
+                        return -1;                                                                 \
+                    }                                                                              \
+                    m_ = tag | (uint32_t)n;                                                        \
+                    map[k_] = (uint16_t)m_;                                                        \
+                    tl_enc_mask(t, base + (uint32_t)n, COL(ia), COL(ib), t->m_lv[ph]);             \
+                    n++;                                                                           \
+                }                                                                                  \
+                curs[ph] = base + (m_ & 0x3FFu);                                                   \
+            }                                                                                      \
+            dst[s] = (uint16_t)curs[ph];                                                           \
+        }                                                                                          \
+        return n;                                                                                  \
+    }
+#define TL_RAW8(i)   ((uint32_t)pal[i])
+#define TL_RAW444(a) ((uint32_t)((const uint16_t *)px)[a] & 0xfffu)   /* the colour is the key */
+#define TL_RAW555(a) ((((const uint16_t *)px)[a] >> 1 & 0xfu) << 8 | (((const uint16_t *)px)[a] >> 6 & 0xfu) << 4 | (((const uint16_t *)px)[a] >> 11 & 0xfu))
+typedef int (*tl_mask_fn)(tl_t *, uint16_t *, int, const void *, const uint16_t *, uint32_t, uint32_t);
+#if TL_FORMATS & 1
+TL_KERNEL_M(tl_m_pal8, TL_IDX8, TL_RAW8, TL_PAIR_IDX)
+#define TL_M_PAL8 tl_m_pal8
+#else
+#define TL_M_PAL8 NULL
+#endif
+#if TL_FORMATS & 2
+TL_KERNEL_M(tl_m_pal4, TL_IDX4, TL_RAW8, 16)
+#define TL_M_PAL4 tl_m_pal4
+#else
+#define TL_M_PAL4 NULL
+#endif
+#if TL_FORMATS & 4
+TL_KERNEL_M(tl_m_rgb444, TL_RAW444, TL_COLD, 0)
+#define TL_M_RGB444 tl_m_rgb444
+#else
+#define TL_M_RGB444 NULL
+#endif
+#if TL_FORMATS & 8
+TL_KERNEL_M(tl_m_rgb555, TL_RAW555, TL_COLD, 0)
+#define TL_M_RGB555 tl_m_rgb555
+#else
+#define TL_M_RGB555 NULL
+#endif
+static const tl_mask_fn tl_mask_k[4] = {TL_M_PAL8, TL_M_PAL4, TL_M_RGB444, TL_M_RGB555};
+#endif
 #define TL_K_ROW(FMT) {TL_K_X1(FMT), TL_K_X2(FMT), TL_K_X3(FMT), TL_K_X4(FMT), TL_K_X3_2(FMT)}
 static const tl_kernel_fn tl_kernels[4][5] = {TL_K_ROW_PAL8, TL_K_ROW_PAL4, TL_K_ROW_RGB444, TL_K_ROW_RGB555};
 
@@ -597,6 +695,21 @@ static inline bool tl_active(tl_t *t, uint16_t *it, int page, const frank_line_t
         tl_reset(t);
         tl_grille[ln->fmt](t, dst, w, ln->px, tp, ln->flags, (uint32_t)L->src_x, (uint32_t)(TL_FIXED + page * TL_PAGE),
                            (uint32_t)L->pic_x & 1, g4, xs == 4 ? 2 : 1);
+        return true;
+    }
+#endif
+#if TL_MASK
+    if ((ln->mask || t->mix) && !x3_2 && xs != 3 && tl_mask_k[ln->fmt]) {
+        /* the levels of the four columns: a slot at phase 0 is columns 0, 1 */
+        const uint32_t l1 = ln->mask & 3u, l2 = ln->mask >> 2 & 3u, l3 = ln->mask >> 4 & 3u;
+        t->m_lv[0] = (uint8_t)(l1 << 2);
+        t->m_lv[1] = (uint8_t)(l2 | l3 << 2);
+        t->m_g4 = t->m_lv[0] != t->m_lv[1];
+        t->m_ph0 = (uint8_t)(L->pic_x & 1);
+        t->m_sh = (uint8_t)(xs == 4 ? 2 : xs == 2 ? 1 : 0);
+        t->m_flags = ln->flags;
+        tl_reset(t);
+        tl_mask_k[ln->fmt](t, dst, w, ln->px, pal, (uint32_t)L->src_x, (uint32_t)(TL_FIXED + page * TL_PAGE));
         return true;
     }
 #endif

@@ -71,5 +71,8 @@ uint32_t vga_scan_lines(void);
 uint32_t vga_scan_mem_bytes(void);
 /* the line formats the renderer was built for (bit n = FRANK_PX_n: FRANK_VGA_FORMATS) */
 uint32_t vga_scan_formats(void);
+/* the colour mix (frank_video_set_colour_mix): its 48 words or NULL; false:
+ * not built in (FRANK_VIDEO_MASK) */
+bool vga_scan_set_colour_mix(const uint32_t *mix);
 /* the PWM weights in force: k (cycles a pixel; PIO 2), 0 when the pixels are narrow */
 int vga_scan_pwm_k(void);
