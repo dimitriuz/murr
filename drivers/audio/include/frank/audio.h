@@ -69,6 +69,10 @@ void frank_audio_set_volume(unsigned shift);
  * FRANK_AUDIO_DMA_FRAMES (64..512, 256 by default) is the DMA block of both, the
  * latency they add twice over. */
 void frank_audio_set_pins(int i2s_data, int i2s_bclk, int i2s_lrck, int pwm_left, int pwm_right);
+/* An ES8311 board file's firmware on a board without the codec (present = false: no MCLK, no I2C set-up), or on
+ * one with it on other pins (-1 keeps the board file's). Before frank_audio_init(). A no-op on a board file
+ * without the ES8311. */
+void frank_audio_set_es8311(bool present, int mclk, int i2c_sda, int i2c_scl);
 
 #ifdef __cplusplus
 }

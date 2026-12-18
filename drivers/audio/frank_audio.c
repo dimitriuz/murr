@@ -87,6 +87,23 @@ void frank_audio_set_pins(int i2s_data, int i2s_bclk, int i2s_lrck, int pwm_left
 #endif
 }
 
+/* MURR (pico-hatari): the ES8311 and the pins it hangs on, at run time. A firmware built for a board that has
+ * the codec, and run on one that has not (a plain I2S DAC), turns it off; the board file's values are the default. */
+#if FRANK_AUDIO_I2S_DAC_ES8311
+static bool codec_es8311 = true;
+static int pin_mclk = FRANK_AUDIO_I2S_MCLK, pin_i2c_sda = FRANK_I2C_SDA, pin_i2c_scl = FRANK_I2C_SCL;
+void frank_audio_set_es8311(bool present, int mclk, int i2c_sda, int i2c_scl) {
+    codec_es8311 = present;
+    if (mclk >= 0) pin_mclk = mclk;
+    if (i2c_sda >= 0) pin_i2c_sda = i2c_sda;
+    if (i2c_scl >= 0) pin_i2c_scl = i2c_scl;
+}
+#else
+void frank_audio_set_es8311(bool present, int mclk, int i2c_sda, int i2c_scl) {
+    (void)present; (void)mclk; (void)i2c_sda; (void)i2c_scl;
+}
+#endif
+
 /* The ring's storage is also the HDMI audio ring's (frank_video.c takes it
  * through this symbol instead of its own): a firmware plays through one
  * output, so linking frank_audio costs one ring, not two. */
@@ -177,13 +194,15 @@ static bool start_i2s(uint32_t rate) {
         i2s_cfg.clock_pin_base = (uint)pin_i2s_bclk;   /* LRCK = BCLK + 1 */
     }
 #if FRANK_AUDIO_I2S_DAC_ES8311
+    if (codec_es8311) {
     /* MCLK at 256 fs from clk_sys on its GPOUT pin, and the I2S clock the same
      * divider times four: the two cannot drift. The rate is clk_sys / 256 /
      * that whole divider: 49.2 kHz for 49716 at 504 MHz */
     const uint32_t sys = clock_get_hz(clk_sys);
     const uint32_t mdiv = (sys + 128u * rate) / (256u * rate);
-    clock_gpio_init(FRANK_AUDIO_I2S_MCLK, CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_VALUE_CLK_SYS, (float)mdiv);
+    clock_gpio_init(pin_mclk, CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_VALUE_CLK_SYS, (float)mdiv);
     i2s_cfg.clkdiv = (mdiv * 4u) << 8;
+    }
 #endif
     i2s_cfg.pio = PIO_INSTANCE(FRANK_PIO_I2S);
     i2s_cfg.dma_trans_count = FRANK_AUDIO_DMA_FRAMES;
@@ -202,8 +221,10 @@ static bool start_i2s(uint32_t rate) {
     if (!tlv320_init_route(FRANK_I2C_SDA, FRANK_I2C_SCL, codec_route)) return false;
 #endif
 #if FRANK_AUDIO_I2S_DAC_ES8311
+    if (codec_es8311) {
     sleep_ms(5);    /* the clocks running before the codec is told what it gets */
-    if (!es8311_init(FRANK_I2C_SDA, FRANK_I2C_SCL)) return false;
+    if (!es8311_init(pin_i2c_sda, pin_i2c_scl)) return false;
+    }
 #endif
     return true;
 }
