@@ -23,6 +23,20 @@
 
 #include "ff.h"
 #include "diskio.h"
+
+#ifndef SDCARD_PIO
+/* MURR (pico-hatari): the hardware-SPI pins, run-time (sdcard.h). Defaults are the board file's. */
+int g_sd_pin_sck = SDCARD_DEF_SCK, g_sd_pin_mosi = SDCARD_DEF_MOSI;
+int g_sd_pin_miso = SDCARD_DEF_MISO, g_sd_pin_cs = SDCARD_DEF_CS;
+
+bool frank_sd_set_spi_pins(int sck, int mosi, int miso, int cs) {
+    if (!SDCARD_PINS_FIT_HW(sck, mosi, miso) || cs < 0 || cs > 47) return false;
+    g_sd_pin_sck = sck, g_sd_pin_mosi = mosi, g_sd_pin_miso = miso, g_sd_pin_cs = cs;
+    return true;
+}
+#else
+bool frank_sd_set_spi_pins(int sck, int mosi, int miso, int cs) { (void)sck; (void)mosi; (void)miso; (void)cs; return false; }
+#endif
 #include <stdlib.h>	/* free(): the self-test buffer */
 
 void sd_async_quiesce(void);   /* below, with disk_read */

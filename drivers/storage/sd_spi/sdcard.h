@@ -9,27 +9,38 @@
 #include "pico.h"
 
 #if defined(FRANK_HAS_SD_SPI_FALLBACK)
-#define SDCARD_PIN_SPI0_SCK  FRANK_SD_SPI_FALLBACK_CLK
-#define SDCARD_PIN_SPI0_MOSI FRANK_SD_SPI_FALLBACK_CMD
-#define SDCARD_PIN_SPI0_MISO FRANK_SD_SPI_FALLBACK_DAT0
-#define SDCARD_PIN_SPI0_CS   FRANK_SD_SPI_FALLBACK_DAT3
+#define SDCARD_DEF_SCK  FRANK_SD_SPI_FALLBACK_CLK
+#define SDCARD_DEF_MOSI FRANK_SD_SPI_FALLBACK_CMD
+#define SDCARD_DEF_MISO FRANK_SD_SPI_FALLBACK_DAT0
+#define SDCARD_DEF_CS   FRANK_SD_SPI_FALLBACK_DAT3
 #elif defined(FRANK_SD_MODE_SPI)
-#define SDCARD_PIN_SPI0_SCK  FRANK_SD_CLK
-#define SDCARD_PIN_SPI0_MOSI FRANK_SD_CMD
-#define SDCARD_PIN_SPI0_MISO FRANK_SD_DAT0
-#define SDCARD_PIN_SPI0_CS   FRANK_SD_DAT3
+#define SDCARD_DEF_SCK  FRANK_SD_CLK
+#define SDCARD_DEF_MOSI FRANK_SD_CMD
+#define SDCARD_DEF_MISO FRANK_SD_DAT0
+#define SDCARD_DEF_CS   FRANK_SD_DAT3
 #else
 #error "sd_spi: the board has no SPI microSD (boards/*.yaml sd.mode)"
 #endif
 
 /* GPIO n's SPI function is on SPI((n / 8) % 2), as RX when n % 4 == 0, SCK at 2,
  * TX at 3: hardware SPI when the card's pins fit that, on one block. */
-#define SDCARD_HW_PINS (SDCARD_PIN_SPI0_SCK % 4 == 2 && SDCARD_PIN_SPI0_MOSI == SDCARD_PIN_SPI0_SCK + 1 && \
-                        SDCARD_PIN_SPI0_MISO % 4 == 0 && \
-                        (SDCARD_PIN_SPI0_SCK / 8) % 2 == (SDCARD_PIN_SPI0_MISO / 8) % 2)
+#define SDCARD_PINS_FIT_HW(sck, mosi, miso) ((sck) % 4 == 2 && (mosi) == (sck) + 1 && (miso) % 4 == 0 && \
+                                             ((sck) / 8) % 2 == ((miso) / 8) % 2)
+#define SDCARD_HW_PINS SDCARD_PINS_FIT_HW(SDCARD_DEF_SCK, SDCARD_DEF_MOSI, SDCARD_DEF_MISO)
 #if SDCARD_HW_PINS && !defined(FRANK_SD_FORCE_PIO)
-#define SDCARD_SPI_BUS ((SDCARD_PIN_SPI0_SCK / 8) % 2 ? spi1 : spi0)
+/* MURR (pico-hatari): the hardware-SPI path takes its pins at run time (frank_sd_set_spi_pins,
+ * before the mount), the board file's pins being the default. The PIO path stays compile-time. */
+extern int g_sd_pin_sck, g_sd_pin_mosi, g_sd_pin_miso, g_sd_pin_cs;
+#define SDCARD_PIN_SPI0_SCK  g_sd_pin_sck
+#define SDCARD_PIN_SPI0_MOSI g_sd_pin_mosi
+#define SDCARD_PIN_SPI0_MISO g_sd_pin_miso
+#define SDCARD_PIN_SPI0_CS   g_sd_pin_cs
+#define SDCARD_SPI_BUS (g_sd_pin_sck / 8 % 2 ? spi1 : spi0)
 #else
+#define SDCARD_PIN_SPI0_SCK  SDCARD_DEF_SCK
+#define SDCARD_PIN_SPI0_MOSI SDCARD_DEF_MOSI
+#define SDCARD_PIN_SPI0_MISO SDCARD_DEF_MISO
+#define SDCARD_PIN_SPI0_CS   SDCARD_DEF_CS
 #define SDCARD_PIO PIO_INSTANCE(FRANK_PIO_SD)
 #define SDCARD_PIO_SM (-1)        /* claimed at init */
 #endif

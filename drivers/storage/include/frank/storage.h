@@ -36,6 +36,10 @@ extern "C" {
  * console command. */
 FRESULT frank_sd_mount(void);
 const char *frank_sd_driver(void);   /* "sdio" or "spi" */
+/* The hardware-SPI card's pins, before frank_sd_mount(): a firmware that finds its board at run time.
+ * False (nothing changed) when the pins do not sit on one SPI block's functions (SCK at n % 4 == 2,
+ * MOSI = SCK + 1, MISO at n % 4 == 0, same block), or this build's card is on PIO SPI. */
+bool frank_sd_set_spi_pins(int sck, int mosi, int miso, int cs);
 
 /* ---- a USB stick as volume 1 (FRANK_USB_MSC; without it: never present) ---- */
 
