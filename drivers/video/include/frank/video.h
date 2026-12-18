@@ -92,7 +92,7 @@ void frank_video_init(void);
 /* HSTX output only, before frank_video_init(): the pair order of GPIO 12-19 (per pair from GPIO12: the
  * TMDS lane 0..2 or 3 for the clock, and 1 when P is on the first pin). For a firmware that finds its
  * board at run time; without the call the board file's order is used. */
-void frank_video_set_hstx_pairs(const uint8_t lane[4], const uint8_t pfirst[4]);
+bool frank_video_set_hstx_pairs(const uint8_t lane[4], const uint8_t pfirst[4]);   /* false: not a table (hstx_pairs.h), nothing changed */
 void frank_video_set_row_callback(frank_video_row_fn fn);
 /* 320x240 (the default) or 640x480, before frank_video_start() or while the
  * output runs: then from the next vertical blank, which it waits for (HDMI;

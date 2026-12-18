@@ -80,13 +80,16 @@ static uint32_t mode_resync_us;
 #error "psx_video: HSTX lanes are wired for the M2 layout (clock GPIO12-13 inverted, data 14-19)"
 #endif
 
+#include "frank/hstx_pairs.h"
 /* MURR (pico-hatari): the HSTX bit routing for a pair order: per GPIO pair from the base, a TMDS
  * lane (0..2) or the clock (3), P on the first pin or on the second. */
 static bool s_rt_pairs;
 static uint8_t s_rt_lane[4], s_rt_pfirst[4];
-void frank_video_set_hstx_pairs(const uint8_t lane[4], const uint8_t pfirst[4]) {
+bool frank_video_set_hstx_pairs(const uint8_t lane[4], const uint8_t pfirst[4]) {
+    if (!frank_hstx_pairs_valid(lane, pfirst)) return false;
     for (int i = 0; i < 4; i++) s_rt_lane[i] = lane[i], s_rt_pfirst[i] = pfirst[i];
     s_rt_pairs = true;
+    return true;
 }
 static void hstx_apply_pairs(const uint8_t lane_of[4], const uint8_t pfirst_of[4]) {
     for (uint pair = 0; pair < 4; ++pair) {
