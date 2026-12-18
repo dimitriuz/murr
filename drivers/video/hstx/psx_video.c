@@ -80,6 +80,24 @@ static uint32_t mode_resync_us;
 #error "psx_video: HSTX lanes are wired for the M2 layout (clock GPIO12-13 inverted, data 14-19)"
 #endif
 
+/* MURR (pico-hatari): the HSTX bit routing for a pair order: per GPIO pair from the base, a TMDS
+ * lane (0..2) or the clock (3), P on the first pin or on the second. */
+static bool s_rt_pairs;
+static uint8_t s_rt_lane[4], s_rt_pfirst[4];
+void frank_video_set_hstx_pairs(const uint8_t lane[4], const uint8_t pfirst[4]) {
+    for (int i = 0; i < 4; i++) s_rt_lane[i] = lane[i], s_rt_pfirst[i] = pfirst[i];
+    s_rt_pairs = true;
+}
+static void hstx_apply_pairs(const uint8_t lane_of[4], const uint8_t pfirst_of[4]) {
+    for (uint pair = 0; pair < 4; ++pair) {
+        const uint lane = lane_of[pair];
+        const uint32_t sel = lane == 3 ? HSTX_CTRL_BIT0_CLK_BITS
+                                       : (lane * 10) << HSTX_CTRL_BIT0_SEL_P_LSB | (lane * 10 + 1) << HSTX_CTRL_BIT0_SEL_N_LSB;
+        hstx_ctrl_hw->bit[pair * 2] = sel | (pfirst_of[pair] ? 0 : HSTX_CTRL_BIT0_INV_BITS);
+        hstx_ctrl_hw->bit[pair * 2 + 1] = sel | (pfirst_of[pair] ? HSTX_CTRL_BIT0_INV_BITS : 0);
+    }
+}
+
 // PS1 BGR555: R=4..0, G=9..5, B=14..10. Each lane takes NBITS+1 bits from
 // bit 7 down of the data rotated right by ROT. Lane 0=B, 1=G, 2=R.
 #ifndef PSXV_ROT_R
@@ -835,21 +853,23 @@ void psxv_start(void)
     hstx_ctrl_hw->csr = HSTX_CTRL_CSR_EXPAND_EN_BITS | (uint32_t)MODE_HSTX_CSR_CLKDIV << HSTX_CTRL_CSR_CLKDIV_LSB |
                         5U << HSTX_CTRL_CSR_N_SHIFTS_LSB | 2U << HSTX_CTRL_CSR_SHIFT_LSB | HSTX_CTRL_CSR_EN_BITS;
 
+    /* MURR (pico-hatari): a firmware that found its board at run time sets the pair order itself
+     * (frank_video_set_hstx_pairs); otherwise the board file's order, compile-time, as before. */
+    if (s_rt_pairs) {
+        hstx_apply_pairs(s_rt_lane, s_rt_pfirst);
+    } else
 #if FRANK_VIDEO_HDMI_HAS_PAIRS
-    /* the board's own order (video.hdmi.pairs): per GPIO pair from the base, a
-     * TMDS lane (0..2) or the clock (3), P on the first pin or on the second */
-    static const uint8_t pair_lane[4] = {FRANK_VIDEO_HDMI_PAIR0_LANE, FRANK_VIDEO_HDMI_PAIR1_LANE,
-                                         FRANK_VIDEO_HDMI_PAIR2_LANE, FRANK_VIDEO_HDMI_PAIR3_LANE};
-    static const uint8_t pair_pfirst[4] = {FRANK_VIDEO_HDMI_PAIR0_PFIRST, FRANK_VIDEO_HDMI_PAIR1_PFIRST,
-                                           FRANK_VIDEO_HDMI_PAIR2_PFIRST, FRANK_VIDEO_HDMI_PAIR3_PFIRST};
-    for (uint pair = 0; pair < 4; ++pair) {
-        const uint lane = pair_lane[pair];
-        const uint32_t sel = lane == 3 ? HSTX_CTRL_BIT0_CLK_BITS
-                                       : (lane * 10) << HSTX_CTRL_BIT0_SEL_P_LSB | (lane * 10 + 1) << HSTX_CTRL_BIT0_SEL_N_LSB;
-        hstx_ctrl_hw->bit[pair * 2] = sel | (pair_pfirst[pair] ? 0 : HSTX_CTRL_BIT0_INV_BITS);
-        hstx_ctrl_hw->bit[pair * 2 + 1] = sel | (pair_pfirst[pair] ? HSTX_CTRL_BIT0_INV_BITS : 0);
+    {
+        /* the board's own order (video.hdmi.pairs): per GPIO pair from the base, a
+         * TMDS lane (0..2) or the clock (3), P on the first pin or on the second */
+        static const uint8_t pair_lane[4] = {FRANK_VIDEO_HDMI_PAIR0_LANE, FRANK_VIDEO_HDMI_PAIR1_LANE,
+                                             FRANK_VIDEO_HDMI_PAIR2_LANE, FRANK_VIDEO_HDMI_PAIR3_LANE};
+        static const uint8_t pair_pfirst[4] = {FRANK_VIDEO_HDMI_PAIR0_PFIRST, FRANK_VIDEO_HDMI_PAIR1_PFIRST,
+                                               FRANK_VIDEO_HDMI_PAIR2_PFIRST, FRANK_VIDEO_HDMI_PAIR3_PFIRST};
+        hstx_apply_pairs(pair_lane, pair_pfirst);
     }
 #else
+    {
     hstx_ctrl_hw->bit[0] = HSTX_CTRL_BIT0_CLK_BITS | HSTX_CTRL_BIT0_INV_BITS;
     hstx_ctrl_hw->bit[1] = HSTX_CTRL_BIT0_CLK_BITS;
     for (uint pair = 0; pair < 3; ++pair) {
@@ -865,6 +885,7 @@ void psxv_start(void)
                                                                                     << HSTX_CTRL_BIT0_SEL_N_LSB;
         hstx_ctrl_hw->bit[bit] = lane_data_sel_bits | HSTX_CTRL_BIT0_INV_BITS;
         hstx_ctrl_hw->bit[bit + 1] = lane_data_sel_bits;
+    }
     }
 #endif
 
