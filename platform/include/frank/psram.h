@@ -53,6 +53,11 @@ size_t frank_psram_init(void);
  * malloc use it. Nothing may touch .psram_bss / .psram_data before this. */
 size_t frank_psram_init_cs(unsigned cs, unsigned max_mhz);
 
+/* The PSRAM read delay for this board (boards/<id>.yaml clocks.psram_rxdelay), before frank_psram_init_cs(): a
+ * run-time board's tuned value (the rule's gives 4 where M2 needs 6 at 168 MHz). -1 returns to the rule. Not used
+ * once the part has stepped down to a lower speed. */
+void frank_psram_set_rxdelay(int rxdelay);
+
 /* frank_psram_init_cs() on the board file's chip selects in their order
  * (boards/<id>.yaml psram.cs, FRANK_PSRAM_CS_LIST: the package's own pin, the
  * other package's, the carrier's PSRAM pads; a pin this package lacks is

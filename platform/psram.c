@@ -114,6 +114,10 @@ static void __no_inline_not_in_flash_func(reset_and_read_id)(unsigned cs) {
     restore_interrupts(irq);
 }
 
+/* MURR (pico-hatari): a read delay a firmware that found its board at run time gives (-1: the rule's). */
+static int rxdelay_override = -1;
+void frank_psram_set_rxdelay(int rxdelay) { rxdelay_override = rxdelay; }
+
 static void __no_inline_not_in_flash_func(setup_qpi)(unsigned cs, unsigned mhz) {
     const int clock_hz = (int)clock_get_hz(clk_sys);
     if (freq_cap_mhz && mhz > freq_cap_mhz) mhz = freq_cap_mhz;
@@ -140,6 +144,7 @@ static void __no_inline_not_in_flash_func(setup_qpi)(unsigned cs, unsigned mhz) 
         divisor == (FRANK_BOARD_CPU_MHZ + FRANK_BOARD_PSRAM_MHZ - 1) / FRANK_BOARD_PSRAM_MHZ)
         rxdelay = FRANK_BOARD_PSRAM_RXDELAY;
 #endif
+    if (rxdelay_override >= 0 && !freq_cap_mhz) rxdelay = rxdelay_override;   /* the board's own, at its own speed */
     if (rxdelay > 7) rxdelay = 7;                        /* a 3-bit field */
     const int period_fs = (int)(1000000000000000ll / clock_hz);
     const int max_select = (125 * 1000000) / period_fs;   /* tCEM 8 us, in 64-cycle units */
